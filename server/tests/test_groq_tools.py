@@ -85,3 +85,20 @@ def test_groq_http_error_raises_for_handler(app):
 def test_unknown_hub_type_fails_at_boot(load_app):
     with pytest.raises(SystemExit, match="HOME_HUB_TYPE"):
         load_app(HOME_HUB_TYPE="zigbee2000")
+
+
+def test_end_to_end_tool_call_reaches_home_assistant(load_app):
+    from test_home_hub import FakeHA
+    app = load_app(GROQ_API_KEY="gsk_test", ALEXA_SKILL_ID=conftest.TEST_SKILL_ID,
+                   HOME_HUB_TYPE="homeassistant", HOME_HUB_URL="http://ha.local:8123",
+                   HOME_HUB_TOKEN="ha_token")
+    fake = FakeHA()
+    app.hub.http = fake
+    reply = groq_reply(tool_calls=[call(
+        "control_home", {"area": "garden", "device": "gate", "action": "open"})])
+    with mock.patch.object(app.requests, "post", return_value=reply):
+        with app.app.test_request_context("/"):
+            out = app.ask_groq("open the gate", [])
+    assert out == "Done — opened the Garden gate."
+    assert fake.services() == [("cover/open_cover", {"entity_id": ["cover.main_gate"]})]
+    assert app.app.test_client().get("/health").get_json()["hub"] == "homeassistant"
