@@ -13,9 +13,11 @@ Logs (clean, per-turn):
 
 Env vars:
   GROQ_API_KEY   (required) your Groq key from console.groq.com
-  ALEXA_SKILL_ID (required) skill id (amzn1.ask.skill.xxxx) — rejects other skills
+  ALEXA_SKILL_ID (required) skill id (amzn1.ask.skill.xxxx) — enforced: requests from
+                 any other skill are rejected; if unset, every Alexa POST gets HTTP 503
   GROQ_MODEL     (optional) default openai/gpt-oss-120b  (gpt-oss-20b for speed)
   PORT           (optional) default 8080
+  LEXI_LOG_DIR   (optional) where logs go, default server/logs
   LOG_LEVEL      (optional) INFO | DEBUG   (DEBUG just adds slot detail — still tidy)
   RELOAD         (optional) 1 to auto-restart on code edits
   SSL_CERT_FILE  certifi CA bundle so urllib can verify Alexa's signature cert chain
@@ -49,7 +51,8 @@ warnings.filterwarnings("ignore")  # hush CryptographyDeprecationWarning etc.
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 RELOAD = os.environ.get("RELOAD", "0") == "1"
-LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+LOG_DIR = os.environ.get("LEXI_LOG_DIR", "").strip() or \
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 TURNS_LOG = os.path.join(LOG_DIR, "turns.jsonl")
 
@@ -403,6 +406,11 @@ class LogResponse(AbstractResponseInterceptor):
 #  Skill + Flask wiring                                                        #
 # --------------------------------------------------------------------------- #
 sb = SkillBuilder()
+# Enforce the skill ID. CustomSkill.invoke() compares the envelope's application id
+# with this value and raises on mismatch, so another developer's skill pointed at our
+# URL is refused. (SkillAdapter(skill_id=...) below is only a registry key — it does
+# NOT check anything.) Empty → None here, and the HTTP route fails closed with 503.
+sb.skill_id = SKILL_ID or None
 for h in (LaunchHandler(), AskLexiHandler(), HelpHandler(),
           CancelStopHandler(), FallbackHandler(), SessionEndedHandler()):
     sb.add_request_handler(h)
@@ -422,6 +430,9 @@ def health():
 @app.before_request
 def _start_turn():
     if request.path == "/" and request.method == "POST":
+        if not SKILL_ID:
+            # Fail closed: without a skill id we can't tell our skill from anyone's.
+            return jsonify(error="ALEXA_SKILL_ID is not set; refusing Alexa requests"), 503
         g.t_start = time.time()
         t = turn()
         t["ts"] = datetime.now().isoformat(timespec="seconds")
@@ -458,7 +469,8 @@ def _end_turn(response):
 
 
 # SkillAdapter verifies Alexa's request signature + timestamp and dispatches.
-skill_adapter = SkillAdapter(skill=sb.create(), skill_id=SKILL_ID, app=app)
+skill = sb.create()
+skill_adapter = SkillAdapter(skill=skill, skill_id=SKILL_ID or "lexi", app=app)
 skill_adapter.register(app=app, route="/")
 
 
