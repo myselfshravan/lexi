@@ -27,6 +27,7 @@ import sys
 import json
 import time
 import logging
+import threading
 import warnings
 from logging.handlers import RotatingFileHandler
 from datetime import datetime
@@ -43,6 +44,8 @@ from ask_sdk_core.dispatch_components import (
 )
 import ask_sdk_core.utils as ask_utils
 from flask_ask_sdk.skill_adapter import SkillAdapter
+
+import home_hub
 
 # --------------------------------------------------------------------------- #
 #  Logging — clean: only our "lexi" logger talks; everything else is hushed    #
@@ -82,11 +85,18 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 
-# Home-automation hub (Schneider / Wiser / KNX-IP gateway / Home Assistant / etc.)
-# Leave HOME_HUB_URL empty to run in DRY-RUN mode (Lexi understands & confirms the
+GROQ_TIMEOUT = 5  # s — Groq max seen in the logs is 3.5 s; Alexa gives up at ~8 s
+
+# Home-automation hub — see home_hub.py. HOME_HUB_TYPE = dryrun | webhook | homeassistant.
+# Unset: webhook if HOME_HUB_URL is set, else DRY-RUN (Lexi understands & confirms the
 # command and logs it, but doesn't fire it) — safe for demos before wiring your hub.
+HUB_TYPE = os.environ.get("HOME_HUB_TYPE", "").strip()
 HUB_URL = os.environ.get("HOME_HUB_URL", "").strip()
 HUB_TOKEN = os.environ.get("HOME_HUB_TOKEN", "").strip()
+try:
+    hub = home_hub.make_hub(HUB_TYPE, HUB_URL, HUB_TOKEN)
+except ValueError as e:
+    raise SystemExit(f"Lexi config error: {e}")
 
 PERSONA = (
     "You are Lexi, a witty, warm home assistant living in an Amazon Echo - a Jarvis "
@@ -188,48 +198,41 @@ def get_weather(city):
             f"with wind at {round(c['wind_speed_10m'])} kilometers per hour.")
 
 
-def hub_request(payload):
-    """Send a command to your home-automation hub. Point HOME_HUB_URL at your
-    Schneider/Wiser hub, KNX-IP gateway, or Home Assistant REST endpoint. Until it's
-    set, run in dry-run (understand + confirm + log the command, but don't fire it)."""
-    if not HUB_URL:
-        log.info("   home (DRY-RUN) > %s", payload)
-        return True
-    headers = {"Content-Type": "application/json"}
-    if HUB_TOKEN:
-        headers["Authorization"] = f"Bearer {HUB_TOKEN}"
-    r = requests.post(HUB_URL, json=payload, headers=headers, timeout=5)
-    r.raise_for_status()
-    return True
-
-
 def control_home(area, device, action, value=None):
-    ok = hub_request({"type": "control", "area": area, "device": device,
-                      "action": action, "value": value})
-    if not ok:
-        return "I couldn't reach the home hub."
-    verb = {"on": "turned on", "off": "turned off", "toggle": "toggled",
-            "open": "opened", "close": "closed", "stop": "stopped",
-            "set": "set"}.get(action, action)
-    tail = f" to {value}" if value else ""
-    return f"Done — {verb} the {area} {device}{tail}."
+    return hub.control(area, device, action, value)
 
 
 def run_scene(scene):
-    ok = hub_request({"type": "scene", "scene": scene})
-    return f"Running the {scene} scene." if ok else "I couldn't reach the home hub."
+    return hub.scene(scene)
+
+
+TOOL_FUNCS = {"control_home": control_home, "run_scene": run_scene,
+              "get_weather": get_weather}
 
 
 def dispatch_tool(name, args):
+    """Run one tool and return a sentence to speak. Never raises: every failure
+    becomes a truthful spoken line instead of a generic 'brain hiccup'."""
     log.info("   · tool  %s(%s)", name, args)
     turn()["tools"].append(name)
-    if name == "control_home":
-        return control_home(**args)
-    if name == "run_scene":
-        return run_scene(**args)
-    if name == "get_weather":
-        return get_weather(**args)
-    return "That tool isn't available."
+    fn = TOOL_FUNCS.get(name)
+    if fn is None:
+        return "That tool isn't available."
+    try:
+        return fn(**args)
+    except home_hub.HubError as e:
+        turn()["error"] = e.speech
+        return e.speech
+    except TypeError as e:  # model sent missing/unknown arguments
+        log.error("   · tool %s bad args: %s", name, e)
+        turn()["error"] = f"bad args: {e}"
+        return "I didn't get which device you meant. Say it again with the room?"
+    except Exception as e:
+        log.error("   · tool %s failed: %s", name, e)
+        turn()["error"] = f"{name}: {e}"
+        if name == "get_weather":
+            return "I couldn't get the weather right now."
+        return "That didn't work on my end. Try again?"
 
 
 # --------------------------------------------------------------------------- #
@@ -253,7 +256,7 @@ def ask_groq(question, history):
         headers={"Authorization": f"Bearer {GROQ_KEY}"},
         json={"model": MODEL, "messages": messages, "tools": TOOLS,
               "tool_choice": "auto", "max_tokens": 220, "temperature": 0.7},
-        timeout=6,
+        timeout=GROQ_TIMEOUT,
     )
     t["groq_ms"] += (time.time() - t0) * 1000
     if r.status_code != 200:
@@ -265,9 +268,18 @@ def ask_groq(question, history):
     t["tokens_out"] += usage.get("completion_tokens", 0) or 0
     msg = body["choices"][0]["message"]
     if msg.get("tool_calls"):
-        outs = [dispatch_tool(tc["function"]["name"],
-                              json.loads(tc["function"]["arguments"] or "{}"))
-                for tc in msg["tool_calls"]]
+        outs = []
+        for tc in msg["tool_calls"]:
+            fn = tc.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+                if not isinstance(args, dict):
+                    raise ValueError("arguments are not an object")
+            except ValueError as e:
+                log.error("   · tool %s unparseable args: %s", fn.get("name"), e)
+                outs.append("I didn't catch the details of that command. Say it again?")
+                continue
+            outs.append(dispatch_tool(fn.get("name"), args))
         answer = " ".join(o for o in outs if o).strip() or "Done."
     else:
         answer = (msg.get("content") or "Hmm, I blanked on that one.").strip()
@@ -308,11 +320,14 @@ class AskLexiHandler(AbstractRequestHandler):
         if not query:
             return keep_listening(handler_input, "I didn't catch that. Say it again?")
         hist = handler_input.attributes_manager.session_attributes.get("history", [])
-        try:
-            answer = ask_groq(query, hist)
-        except Exception as e:
-            log.error("   · groq failed: %s", e)
-            answer = "My brain hiccuped. Try that again?"
+        if not GROQ_KEY:
+            answer = "I can't think yet: my Groq key isn't set. Add GROQ_API_KEY and restart me."
+        else:
+            try:
+                answer = ask_groq(query, hist)
+            except Exception as e:
+                log.error("   · groq failed: %s", e)
+                answer = "My brain hiccuped. Try that again?"
         hist += [{"role": "user", "content": query},
                  {"role": "assistant", "content": answer}]
         handler_input.attributes_manager.session_attributes["history"] = hist[-8:]
@@ -423,7 +438,7 @@ app = Flask(__name__)
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", model=MODEL,
+    return jsonify(status="ok", model=MODEL, hub=hub.kind,
                    groq_key_set=bool(GROQ_KEY), skill_id_set=bool(SKILL_ID))
 
 
@@ -480,18 +495,21 @@ def _banner():
     log.info("  Lexi backend  ·  :%s  ·  %s", PORT, MODEL)
     log.info("  GROQ_API_KEY %s   ALEXA_SKILL_ID %s   log=%s%s",
              ok(GROQ_KEY), ok(SKILL_ID), LOG_LEVEL, "  reload" if RELOAD else "")
+    log.info("  home hub   : %s", hub.kind)
     log.info("  human log  : %s", os.path.join(LOG_DIR, "lexi.log"))
     log.info("  metrics log: %s", TURNS_LOG)
     log.info("─" * 56)
     if not GROQ_KEY:
         log.info("  !! GROQ_API_KEY not set — answers will fail")
     if not SKILL_ID:
-        log.info("  !! ALEXA_SKILL_ID not set — Alexa requests will be REJECTED")
+        log.info("  !! ALEXA_SKILL_ID not set — Alexa requests will be REJECTED (503)")
 
 
 if __name__ == "__main__":
     # avoid double banner when the reloader spawns its child
     if not RELOAD or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         _banner()
+        # Pre-load the hub's room/scene map so the first command doesn't pay for it.
+        threading.Thread(target=hub.warm, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT, threaded=True,
             debug=False, use_reloader=RELOAD)
