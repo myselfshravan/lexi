@@ -20,7 +20,7 @@ Env vars:
   LEXI_LOG_DIR   (optional) where logs go, default server/logs
   LOG_LEVEL      (optional) INFO | DEBUG   (DEBUG just adds slot detail — still tidy)
   RELOAD         (optional) 1 to auto-restart on code edits
-  SSL_CERT_FILE  certifi CA bundle so urllib can verify Alexa's signature cert chain
+  SSL_CERT_FILE  (optional) CA bundle for verifying Alexa's signing cert; defaults to certifi
 """
 import os
 import sys
@@ -32,6 +32,7 @@ import warnings
 from logging.handlers import RotatingFileHandler
 from datetime import datetime
 
+import certifi
 import requests
 from flask import Flask, jsonify, request, g, has_request_context
 
@@ -51,6 +52,10 @@ import home_hub
 #  Logging — clean: only our "lexi" logger talks; everything else is hushed    #
 # --------------------------------------------------------------------------- #
 warnings.filterwarnings("ignore")  # hush CryptographyDeprecationWarning etc.
+
+# ask-sdk verifies Alexa's signing cert chain with urllib, which on python.org macOS
+# builds has no CA bundle — every request then fails verification. Default to certifi.
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 RELOAD = os.environ.get("RELOAD", "0") == "1"
@@ -460,27 +465,34 @@ def _end_turn(response):
         t = turn()
         if not t.get("request_type"):
             return response  # rejected before dispatch (bad signature) — stay quiet
-        t["total_ms"] = round((time.time() - getattr(g, "t_start", time.time())) * 1000, 1)
-        t["groq_ms"] = round(t.get("groq_ms", 0.0), 1)
-        t["status"] = response.status_code
-        # one tidy summary line per turn
-        bits = [f"{t['total_ms']:.0f}ms"]
-        if t["groq_ms"]:
-            bits.append(f"groq {t['groq_ms']:.0f}ms")
-            bits.append(f"{t['tokens_in']}/{t['tokens_out']} tok")
-        if t["tools"]:
-            bits.append("tools " + ",".join(t["tools"]))
-        bits.append("mic open" if t.get("end_session") is False else "session end")
-        log.info("✓ %s%s  ·  %s", t["request_type"],
-                 f"[{t['intent']}]" if t.get("intent") else "", "  ·  ".join(bits))
-        if t.get("answer"):
-            log.info('   “%s”', _clip(t["answer"], 110))
-        try:
-            with open(TURNS_LOG, "a") as fh:
-                fh.write(json.dumps(t, ensure_ascii=False) + "\n")
-        except Exception as e:
-            log.error("could not write turns.jsonl: %s", e)
+        finish_turn(t, getattr(g, "t_start", time.time()), response.status_code)
     return response
+
+
+def finish_turn(t, t_start, status, source=None):
+    """Log one tidy summary line per turn and append it to turns.jsonl.
+    Shared by the HTTP route and the lexi_cli simulator (source="cli")."""
+    t["total_ms"] = round((time.time() - t_start) * 1000, 1)
+    t["groq_ms"] = round(t.get("groq_ms", 0.0), 1)
+    t["status"] = status
+    if source:
+        t["source"] = source
+    bits = [f"{t['total_ms']:.0f}ms"]
+    if t["groq_ms"]:
+        bits.append(f"groq {t['groq_ms']:.0f}ms")
+        bits.append(f"{t['tokens_in']}/{t['tokens_out']} tok")
+    if t["tools"]:
+        bits.append("tools " + ",".join(t["tools"]))
+    bits.append("mic open" if t.get("end_session") is False else "session end")
+    log.info("✓ %s%s  ·  %s", t.get("request_type"),
+             f"[{t['intent']}]" if t.get("intent") else "", "  ·  ".join(bits))
+    if t.get("answer"):
+        log.info('   “%s”', _clip(t["answer"], 110))
+    try:
+        with open(TURNS_LOG, "a") as fh:
+            fh.write(json.dumps(t, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log.error("could not write turns.jsonl: %s", e)
 
 
 # SkillAdapter verifies Alexa's request signature + timestamp and dispatches.

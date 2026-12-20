@@ -4,3 +4,4 @@ ask-sdk-webservice-support
 flask-ask-sdk
 requests
 python-dotenv
+certifi
