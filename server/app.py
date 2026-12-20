@@ -3,7 +3,8 @@ Lexi — self-hosted Alexa skill backend (Flask + Groq).
 
 Runs your Echo skill on your own machine instead of Amazon's (broken) hosted
 Lambda. A Cloudflare tunnel exposes this over HTTPS; Alexa POSTs signed requests
-to it, this app verifies the signature, runs the skill, and calls Groq.
+to it, this app verifies the signature, timestamp and skill ID, runs the skill,
+calls Groq, and drives your home hub. `lexi_cli.py` runs the same skill from a terminal.
 
 Logs (clean, per-turn):
   logs/lexi.log     rotating human log — one tidy block per turn
@@ -16,6 +17,9 @@ Env vars:
   ALEXA_SKILL_ID (required) skill id (amzn1.ask.skill.xxxx) — enforced: requests from
                  any other skill are rejected; if unset, every Alexa POST gets HTTP 503
   GROQ_MODEL     (optional) default openai/gpt-oss-120b  (gpt-oss-20b for speed)
+  HOME_HUB_TYPE  (optional) dryrun | webhook | homeassistant — see home_hub.py
+  HOME_HUB_URL   (optional) webhook URL or Home Assistant base URL
+  HOME_HUB_TOKEN (optional) Bearer token for the hub (never logged)
   PORT           (optional) default 8080
   LEXI_LOG_DIR   (optional) where logs go, default server/logs
   LOG_LEVEL      (optional) INFO | DEBUG   (DEBUG just adds slot detail — still tidy)

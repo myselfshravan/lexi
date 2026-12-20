@@ -4,23 +4,24 @@
       "locales": {
         "en-US": {
           "name": "Lexi",
-          "summary": "A fast, witty Groq-powered assistant.",
-          "description": "Lexi routes your questions to a Groq LLM and can call tools like weather. Open Lexi and just talk.",
+          "summary": "A fast, witty Groq-powered assistant that also runs your smart home.",
+          "description": "Lexi sends your questions to a Groq LLM on a self-hosted backend and controls your smart home in plain English: lights, fans, ACs, curtains, gates and scenes. Open my lexi and just talk.",
           "examplePhrases": [
-            "Alexa, open Lexi",
-            "Alexa, ask Lexi what is the weather in Bangalore",
-            "Alexa, ask Lexi why the sky is blue"
+            "Alexa, open my lexi",
+            "Alexa, ask my lexi why the sky is blue",
+            "Alexa, ask my lexi to turn on the living room lights"
           ],
           "keywords": [
             "assistant",
             "groq",
             "ai",
-            "chat"
+            "chat",
+            "smart home"
           ]
         }
       },
       "isAvailableWorldwide": true,
-      "testingInstructions": "Say 'open Lexi' then ask a question. Requires GROQ_API_KEY set in the Lambda.",
+      "testingInstructions": "Say 'open my lexi' then ask a question or give a home command. Requires the self-hosted backend (server/) running with GROQ_API_KEY and ALEXA_SKILL_ID set.",
       "category": "KNOWLEDGE_AND_TRIVIA",
       "distributionCountries": []
     },
