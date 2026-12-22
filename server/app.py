@@ -3,7 +3,8 @@ Lexi — self-hosted Alexa skill backend (Flask + Groq).
 
 Runs your Echo skill on your own machine instead of Amazon's (broken) hosted
 Lambda. A Cloudflare tunnel exposes this over HTTPS; Alexa POSTs signed requests
-to it, this app verifies the signature, runs the skill, and calls Groq.
+to it, this app verifies the signature, timestamp and skill ID, runs the skill,
+calls Groq, and drives your home hub. `lexi_cli.py` runs the same skill from a terminal.
 
 Logs (clean, per-turn):
   logs/lexi.log     rotating human log — one tidy block per turn
@@ -13,22 +14,29 @@ Logs (clean, per-turn):
 
 Env vars:
   GROQ_API_KEY   (required) your Groq key from console.groq.com
-  ALEXA_SKILL_ID (required) skill id (amzn1.ask.skill.xxxx) — rejects other skills
+  ALEXA_SKILL_ID (required) skill id (amzn1.ask.skill.xxxx) — enforced: requests from
+                 any other skill are rejected; if unset, every Alexa POST gets HTTP 503
   GROQ_MODEL     (optional) default openai/gpt-oss-120b  (gpt-oss-20b for speed)
+  HOME_HUB_TYPE  (optional) dryrun | webhook | homeassistant — see home_hub.py
+  HOME_HUB_URL   (optional) webhook URL or Home Assistant base URL
+  HOME_HUB_TOKEN (optional) Bearer token for the hub (never logged)
   PORT           (optional) default 8080
+  LEXI_LOG_DIR   (optional) where logs go, default server/logs
   LOG_LEVEL      (optional) INFO | DEBUG   (DEBUG just adds slot detail — still tidy)
   RELOAD         (optional) 1 to auto-restart on code edits
-  SSL_CERT_FILE  certifi CA bundle so urllib can verify Alexa's signature cert chain
+  SSL_CERT_FILE  (optional) CA bundle for verifying Alexa's signing cert; defaults to certifi
 """
 import os
 import sys
 import json
 import time
 import logging
+import threading
 import warnings
 from logging.handlers import RotatingFileHandler
 from datetime import datetime
 
+import certifi
 import requests
 from flask import Flask, jsonify, request, g, has_request_context
 
@@ -42,14 +50,21 @@ from ask_sdk_core.dispatch_components import (
 import ask_sdk_core.utils as ask_utils
 from flask_ask_sdk.skill_adapter import SkillAdapter
 
+import home_hub
+
 # --------------------------------------------------------------------------- #
 #  Logging — clean: only our "lexi" logger talks; everything else is hushed    #
 # --------------------------------------------------------------------------- #
 warnings.filterwarnings("ignore")  # hush CryptographyDeprecationWarning etc.
 
+# ask-sdk verifies Alexa's signing cert chain with urllib, which on python.org macOS
+# builds has no CA bundle — every request then fails verification. Default to certifi.
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 RELOAD = os.environ.get("RELOAD", "0") == "1"
-LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+LOG_DIR = os.environ.get("LEXI_LOG_DIR", "").strip() or \
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 TURNS_LOG = os.path.join(LOG_DIR, "turns.jsonl")
 
@@ -79,11 +94,18 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 
-# Home-automation hub (Schneider / Wiser / KNX-IP gateway / Home Assistant / etc.)
-# Leave HOME_HUB_URL empty to run in DRY-RUN mode (Lexi understands & confirms the
+GROQ_TIMEOUT = 5  # s — Groq max seen in the logs is 3.5 s; Alexa gives up at ~8 s
+
+# Home-automation hub — see home_hub.py. HOME_HUB_TYPE = dryrun | webhook | homeassistant.
+# Unset: webhook if HOME_HUB_URL is set, else DRY-RUN (Lexi understands & confirms the
 # command and logs it, but doesn't fire it) — safe for demos before wiring your hub.
+HUB_TYPE = os.environ.get("HOME_HUB_TYPE", "").strip()
 HUB_URL = os.environ.get("HOME_HUB_URL", "").strip()
 HUB_TOKEN = os.environ.get("HOME_HUB_TOKEN", "").strip()
+try:
+    hub = home_hub.make_hub(HUB_TYPE, HUB_URL, HUB_TOKEN)
+except ValueError as e:
+    raise SystemExit(f"Lexi config error: {e}")
 
 PERSONA = (
     "You are Lexi, a witty, warm home assistant living in an Amazon Echo - a Jarvis "
@@ -185,48 +207,41 @@ def get_weather(city):
             f"with wind at {round(c['wind_speed_10m'])} kilometers per hour.")
 
 
-def hub_request(payload):
-    """Send a command to your home-automation hub. Point HOME_HUB_URL at your
-    Schneider/Wiser hub, KNX-IP gateway, or Home Assistant REST endpoint. Until it's
-    set, run in dry-run (understand + confirm + log the command, but don't fire it)."""
-    if not HUB_URL:
-        log.info("   home (DRY-RUN) > %s", payload)
-        return True
-    headers = {"Content-Type": "application/json"}
-    if HUB_TOKEN:
-        headers["Authorization"] = f"Bearer {HUB_TOKEN}"
-    r = requests.post(HUB_URL, json=payload, headers=headers, timeout=5)
-    r.raise_for_status()
-    return True
-
-
 def control_home(area, device, action, value=None):
-    ok = hub_request({"type": "control", "area": area, "device": device,
-                      "action": action, "value": value})
-    if not ok:
-        return "I couldn't reach the home hub."
-    verb = {"on": "turned on", "off": "turned off", "toggle": "toggled",
-            "open": "opened", "close": "closed", "stop": "stopped",
-            "set": "set"}.get(action, action)
-    tail = f" to {value}" if value else ""
-    return f"Done — {verb} the {area} {device}{tail}."
+    return hub.control(area, device, action, value)
 
 
 def run_scene(scene):
-    ok = hub_request({"type": "scene", "scene": scene})
-    return f"Running the {scene} scene." if ok else "I couldn't reach the home hub."
+    return hub.scene(scene)
+
+
+TOOL_FUNCS = {"control_home": control_home, "run_scene": run_scene,
+              "get_weather": get_weather}
 
 
 def dispatch_tool(name, args):
+    """Run one tool and return a sentence to speak. Never raises: every failure
+    becomes a truthful spoken line instead of a generic 'brain hiccup'."""
     log.info("   · tool  %s(%s)", name, args)
     turn()["tools"].append(name)
-    if name == "control_home":
-        return control_home(**args)
-    if name == "run_scene":
-        return run_scene(**args)
-    if name == "get_weather":
-        return get_weather(**args)
-    return "That tool isn't available."
+    fn = TOOL_FUNCS.get(name)
+    if fn is None:
+        return "That tool isn't available."
+    try:
+        return fn(**args)
+    except home_hub.HubError as e:
+        turn()["error"] = e.speech
+        return e.speech
+    except TypeError as e:  # model sent missing/unknown arguments
+        log.error("   · tool %s bad args: %s", name, e)
+        turn()["error"] = f"bad args: {e}"
+        return "I didn't get which device you meant. Say it again with the room?"
+    except Exception as e:
+        log.error("   · tool %s failed: %s", name, e)
+        turn()["error"] = f"{name}: {e}"
+        if name == "get_weather":
+            return "I couldn't get the weather right now."
+        return "That didn't work on my end. Try again?"
 
 
 # --------------------------------------------------------------------------- #
@@ -250,7 +265,7 @@ def ask_groq(question, history):
         headers={"Authorization": f"Bearer {GROQ_KEY}"},
         json={"model": MODEL, "messages": messages, "tools": TOOLS,
               "tool_choice": "auto", "max_tokens": 220, "temperature": 0.7},
-        timeout=6,
+        timeout=GROQ_TIMEOUT,
     )
     t["groq_ms"] += (time.time() - t0) * 1000
     if r.status_code != 200:
@@ -262,9 +277,18 @@ def ask_groq(question, history):
     t["tokens_out"] += usage.get("completion_tokens", 0) or 0
     msg = body["choices"][0]["message"]
     if msg.get("tool_calls"):
-        outs = [dispatch_tool(tc["function"]["name"],
-                              json.loads(tc["function"]["arguments"] or "{}"))
-                for tc in msg["tool_calls"]]
+        outs = []
+        for tc in msg["tool_calls"]:
+            fn = tc.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+                if not isinstance(args, dict):
+                    raise ValueError("arguments are not an object")
+            except ValueError as e:
+                log.error("   · tool %s unparseable args: %s", fn.get("name"), e)
+                outs.append("I didn't catch the details of that command. Say it again?")
+                continue
+            outs.append(dispatch_tool(fn.get("name"), args))
         answer = " ".join(o for o in outs if o).strip() or "Done."
     else:
         answer = (msg.get("content") or "Hmm, I blanked on that one.").strip()
@@ -305,11 +329,14 @@ class AskLexiHandler(AbstractRequestHandler):
         if not query:
             return keep_listening(handler_input, "I didn't catch that. Say it again?")
         hist = handler_input.attributes_manager.session_attributes.get("history", [])
-        try:
-            answer = ask_groq(query, hist)
-        except Exception as e:
-            log.error("   · groq failed: %s", e)
-            answer = "My brain hiccuped. Try that again?"
+        if not GROQ_KEY:
+            answer = "I can't think yet: my Groq key isn't set. Add GROQ_API_KEY and restart me."
+        else:
+            try:
+                answer = ask_groq(query, hist)
+            except Exception as e:
+                log.error("   · groq failed: %s", e)
+                answer = "My brain hiccuped. Try that again?"
         hist += [{"role": "user", "content": query},
                  {"role": "assistant", "content": answer}]
         handler_input.attributes_manager.session_attributes["history"] = hist[-8:]
@@ -403,6 +430,11 @@ class LogResponse(AbstractResponseInterceptor):
 #  Skill + Flask wiring                                                        #
 # --------------------------------------------------------------------------- #
 sb = SkillBuilder()
+# Enforce the skill ID. CustomSkill.invoke() compares the envelope's application id
+# with this value and raises on mismatch, so another developer's skill pointed at our
+# URL is refused. (SkillAdapter(skill_id=...) below is only a registry key — it does
+# NOT check anything.) Empty → None here, and the HTTP route fails closed with 503.
+sb.skill_id = SKILL_ID or None
 for h in (LaunchHandler(), AskLexiHandler(), HelpHandler(),
           CancelStopHandler(), FallbackHandler(), SessionEndedHandler()):
     sb.add_request_handler(h)
@@ -415,13 +447,16 @@ app = Flask(__name__)
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", model=MODEL,
+    return jsonify(status="ok", model=MODEL, hub=hub.kind,
                    groq_key_set=bool(GROQ_KEY), skill_id_set=bool(SKILL_ID))
 
 
 @app.before_request
 def _start_turn():
     if request.path == "/" and request.method == "POST":
+        if not SKILL_ID:
+            # Fail closed: without a skill id we can't tell our skill from anyone's.
+            return jsonify(error="ALEXA_SKILL_ID is not set; refusing Alexa requests"), 503
         g.t_start = time.time()
         t = turn()
         t["ts"] = datetime.now().isoformat(timespec="seconds")
@@ -434,31 +469,39 @@ def _end_turn(response):
         t = turn()
         if not t.get("request_type"):
             return response  # rejected before dispatch (bad signature) — stay quiet
-        t["total_ms"] = round((time.time() - getattr(g, "t_start", time.time())) * 1000, 1)
-        t["groq_ms"] = round(t.get("groq_ms", 0.0), 1)
-        t["status"] = response.status_code
-        # one tidy summary line per turn
-        bits = [f"{t['total_ms']:.0f}ms"]
-        if t["groq_ms"]:
-            bits.append(f"groq {t['groq_ms']:.0f}ms")
-            bits.append(f"{t['tokens_in']}/{t['tokens_out']} tok")
-        if t["tools"]:
-            bits.append("tools " + ",".join(t["tools"]))
-        bits.append("mic open" if t.get("end_session") is False else "session end")
-        log.info("✓ %s%s  ·  %s", t["request_type"],
-                 f"[{t['intent']}]" if t.get("intent") else "", "  ·  ".join(bits))
-        if t.get("answer"):
-            log.info('   “%s”', _clip(t["answer"], 110))
-        try:
-            with open(TURNS_LOG, "a") as fh:
-                fh.write(json.dumps(t, ensure_ascii=False) + "\n")
-        except Exception as e:
-            log.error("could not write turns.jsonl: %s", e)
+        finish_turn(t, getattr(g, "t_start", time.time()), response.status_code)
     return response
 
 
+def finish_turn(t, t_start, status, source=None):
+    """Log one tidy summary line per turn and append it to turns.jsonl.
+    Shared by the HTTP route and the lexi_cli simulator (source="cli")."""
+    t["total_ms"] = round((time.time() - t_start) * 1000, 1)
+    t["groq_ms"] = round(t.get("groq_ms", 0.0), 1)
+    t["status"] = status
+    if source:
+        t["source"] = source
+    bits = [f"{t['total_ms']:.0f}ms"]
+    if t["groq_ms"]:
+        bits.append(f"groq {t['groq_ms']:.0f}ms")
+        bits.append(f"{t['tokens_in']}/{t['tokens_out']} tok")
+    if t["tools"]:
+        bits.append("tools " + ",".join(t["tools"]))
+    bits.append("mic open" if t.get("end_session") is False else "session end")
+    log.info("✓ %s%s  ·  %s", t.get("request_type"),
+             f"[{t['intent']}]" if t.get("intent") else "", "  ·  ".join(bits))
+    if t.get("answer"):
+        log.info('   “%s”', _clip(t["answer"], 110))
+    try:
+        with open(TURNS_LOG, "a") as fh:
+            fh.write(json.dumps(t, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log.error("could not write turns.jsonl: %s", e)
+
+
 # SkillAdapter verifies Alexa's request signature + timestamp and dispatches.
-skill_adapter = SkillAdapter(skill=sb.create(), skill_id=SKILL_ID, app=app)
+skill = sb.create()
+skill_adapter = SkillAdapter(skill=skill, skill_id=SKILL_ID or "lexi", app=app)
 skill_adapter.register(app=app, route="/")
 
 
@@ -468,18 +511,21 @@ def _banner():
     log.info("  Lexi backend  ·  :%s  ·  %s", PORT, MODEL)
     log.info("  GROQ_API_KEY %s   ALEXA_SKILL_ID %s   log=%s%s",
              ok(GROQ_KEY), ok(SKILL_ID), LOG_LEVEL, "  reload" if RELOAD else "")
+    log.info("  home hub   : %s", hub.kind)
     log.info("  human log  : %s", os.path.join(LOG_DIR, "lexi.log"))
     log.info("  metrics log: %s", TURNS_LOG)
     log.info("─" * 56)
     if not GROQ_KEY:
         log.info("  !! GROQ_API_KEY not set — answers will fail")
     if not SKILL_ID:
-        log.info("  !! ALEXA_SKILL_ID not set — Alexa requests will be REJECTED")
+        log.info("  !! ALEXA_SKILL_ID not set — Alexa requests will be REJECTED (503)")
 
 
 if __name__ == "__main__":
     # avoid double banner when the reloader spawns its child
     if not RELOAD or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         _banner()
+        # Pre-load the hub's room/scene map so the first command doesn't pay for it.
+        threading.Thread(target=hub.warm, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT, threaded=True,
             debug=False, use_reloader=RELOAD)
