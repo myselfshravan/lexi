@@ -1,5 +1,7 @@
 # Lexi 🎙️ — a self-hosted Groq brain for your Echo
 
+[![CI](https://github.com/myselfshravan/lexi/actions/workflows/ci.yml/badge.svg)](https://github.com/myselfshravan/lexi/actions/workflows/ci.yml)
+
 A custom Alexa skill for the Echo Dot that **never rejects a question** *and* **controls your entire smart home in plain English** — powered by **Groq**, self-hosted on your own machine, for **free**. A Jarvis you own, running before Alexa+ shipped.
 
 **⚡ 0.86 s median voice round-trip** (Groq median 0.81 s, measured on a real Echo) · **🏠 speaks Home Assistant natively — so it drives Control4, KNX, Zigbee, Z-Wave, Wiser, Hue** · **🔒 verified-only: signature, timestamp and skill ID on every request** · **🧪 55 offline tests**
